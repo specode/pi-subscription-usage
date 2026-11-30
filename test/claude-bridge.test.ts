@@ -174,6 +174,14 @@ test("extension shows observed Claude usage without any request", async () => {
 	const settle = () => new Promise(resolve => setImmediate(resolve));
 	const emit = async (name: string, event: object = {}) => { await handlers.get(name)!(event, ctx); await settle(); };
 	const usage = async () => { await commands.get("usage")!.handler("", ctx); return notices.at(-1); };
+	// The extension reads the real clock, so resets must stay in the future.
+	const nowSeconds = Math.floor(Date.now() / 1_000);
+	const liveHeaders = {
+		...bridgeHeaders,
+		"anthropic-ratelimit-unified-reset": String(nowSeconds + 3_600),
+		"anthropic-ratelimit-unified-5h-reset": String(nowSeconds + 3_600),
+		"anthropic-ratelimit-unified-7d-reset": String(nowSeconds + 4 * 86_400),
+	};
 	const original = globalThis.fetch;
 	let requests = 0;
 	globalThis.fetch = async () => { requests += 1; return new Response("{}"); };
@@ -182,10 +190,10 @@ test("extension shows observed Claude usage without any request", async () => {
 		assert.match(await usage() ?? "", /Waiting: /);
 		assert.equal(statuses.at(-1), undefined);
 
-		await emit("after_provider_response", { status: 200, headers: { ...bridgeHeaders, "content-type": "text/event-stream" } });
+		await emit("after_provider_response", { status: 200, headers: { ...liveHeaders, "content-type": "text/event-stream" } });
 		assert.match(await usage() ?? "", /Waiting: /);
 
-		await emit("after_provider_response", { status: 200, headers: bridgeHeaders });
+		await emit("after_provider_response", { status: 200, headers: liveHeaders });
 		assert.match(statuses.at(-1) ?? "", /^5h 80% .* 1w 87% /);
 		assert.ok(!statuses.includes("usage …"));
 
@@ -193,7 +201,7 @@ test("extension shows observed Claude usage without any request", async () => {
 		ctx.model = { provider: "unknown-provider", id: "other" };
 		await emit("model_select", { model: ctx.model });
 		assert.equal(statuses.at(-1), undefined);
-		await emit("after_provider_response", { status: 200, headers: { ...bridgeHeaders, "anthropic-ratelimit-unified-5h-utilization": "0.9" } });
+		await emit("after_provider_response", { status: 200, headers: { ...liveHeaders, "anthropic-ratelimit-unified-5h-utilization": "0.9" } });
 		ctx.model = model;
 		await emit("model_select", { model: ctx.model });
 		assert.match(statuses.at(-1) ?? "", /^5h 80% /);

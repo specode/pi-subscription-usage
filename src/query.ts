@@ -7,21 +7,8 @@ import {
 	fingerprintResolvedAuth,
 	isAbortError,
 	redactUsageError,
-	sanitizeDisplayText,
 } from "./core.ts";
 import { CODEX_PROVIDER_ID } from "./providers/codex-constants.ts";
-import {
-	ANTIGRAVITY_LOAD_CODE_ASSIST_BODY,
-	ANTIGRAVITY_OFFICIAL_ORIGINS,
-	ANTIGRAVITY_PROVIDER_ID,
-	antigravityQueryOrigins,
-	antigravityRequestHeaders,
-	emailFromAntigravityCredential,
-	extractAntigravityAuth,
-	isAntigravitySubscriptionRequired,
-	isRetryableAntigravityError,
-	normalizeAntigravityUsage,
-} from "./providers/antigravity.ts";
 import {
 	codexAccountIdFromAccessToken,
 	normalizeCodexResetCreditsPayload,
@@ -219,111 +206,7 @@ export const SUPPORTED_ADAPTERS: readonly UsageProviderAdapter[] = [
 			return normalizeGrokBilling(credits, capturedAt, monthly);
 		},
 	},
-	{
-		id: ANTIGRAVITY_PROVIDER_ID,
-		displayName: "Antigravity",
-		providerIds: [ANTIGRAVITY_PROVIDER_ID],
-		officialOrigins: ANTIGRAVITY_OFFICIAL_ORIGINS,
-		semantics: {
-			kind: "consumer-subscription",
-			label: "Antigravity subscription limits",
-		},
-		async query(auth, signal, timeoutMs) {
-			const origins = antigravityQueryOrigins(auth.model?.baseUrl);
-			// Plan metadata is optional; attach the handler now so a quota failure
-			// cannot leave this request as an unhandled rejection.
-			const plan = fetchAntigravityJson(
-				origins,
-				"/v1internal:loadCodeAssist",
-				auth,
-				signal,
-				timeoutMs,
-				"Antigravity code assist endpoint",
-				ANTIGRAVITY_LOAD_CODE_ASSIST_BODY,
-			).then(
-				(result) => result.payload,
-				() => undefined,
-			);
-			const quota = await fetchAntigravityJson(
-				origins,
-				"/v1internal:retrieveUserQuotaSummary",
-				auth,
-				signal,
-				timeoutMs,
-				"Antigravity quota endpoint",
-				{},
-			);
-			const planPayload = await plan;
-			if (signal.aborted) {
-				throw Object.assign(new Error("Usage query aborted."), {
-					name: "AbortError",
-				});
-			}
-
-			return normalizeAntigravityUsage(
-				quota.payload,
-				Date.now(),
-				planPayload,
-				auth.accountEmail,
-			);
-		},
-	},
 ];
-
-async function readAntigravityStoredCredential(): Promise<unknown> {
-	try {
-		const { readStoredCredential } = await import(
-			"@earendil-works/pi-coding-agent",
-		);
-		return readStoredCredential(ANTIGRAVITY_PROVIDER_ID);
-	} catch {
-		return undefined;
-	}
-}
-
-async function fetchAntigravityJson(
-	origins: readonly string[],
-	path: string,
-	auth: ResolvedUsageAuth,
-	signal: AbortSignal,
-	timeoutMs: number,
-	description: string,
-	body: Record<string, unknown>,
-): Promise<{ origin: string; payload: Record<string, unknown> }> {
-	let lastError: unknown;
-	for (const origin of origins) {
-		try {
-			return {
-				origin,
-				payload: await fetchProviderJson(
-					`${origin}${path}`,
-					auth,
-					signal,
-					timeoutMs,
-					description,
-					{
-						method: "POST",
-						body,
-						headers: antigravityRequestHeaders(),
-					},
-				),
-			};
-		} catch (error) {
-			if (isAbortError(error) || signal.aborted) throw error;
-			// Free-tier accounts get this on every origin; it is not a fault.
-			if (isAntigravitySubscriptionRequired(error)) {
-				throw new UsageUnsupportedError(
-					"Antigravity quota summary requires a paid Google AI subscription.",
-				);
-			}
-			lastError = error;
-			if (!isRetryableAntigravityError(error)) throw error;
-		}
-	}
-	throw lastError instanceof Error
-		? lastError
-		: new Error(`${description} failed.`);
-}
 
 export function adapterForProvider(
 	providerId: string | undefined,
@@ -347,18 +230,6 @@ export async function resolveUsageAuth(
 	const UnsupportedModeError = adapter.id === OPENAI_PROVIDER_ID
 		? UsageUnsupportedError
 		: Error;
-	// Packages that reuse a provider id over another transport (for example
-	// pi-antigravity-bridge's agy-bridge://) are not a proxy to refuse loudly.
-	if (
-		current &&
-		adapter.providerIds.includes(current.provider) &&
-		current.baseUrl &&
-		!isHttpUrl(current.baseUrl)
-	) {
-		throw new UsageUnsupportedError(
-			`${adapter.displayName} usage is unavailable for models served over ${sanitizeDisplayText(current.baseUrl, 60)}; only the provider's own HTTPS API reports quota.`,
-		);
-	}
 	if (
 		current &&
 		adapter.providerIds.includes(current.provider) &&
@@ -394,28 +265,13 @@ export async function resolveUsageAuth(
 			`${adapter.displayName} usage cannot send a proxy-resolved credential to an official usage endpoint.`,
 		);
 	}
-	let authorization = headerValue(result.auth.headers, "Authorization");
-	let extractedToken: string | undefined;
-	let accountEmail: string | undefined;
-
-	if (adapter.id === ANTIGRAVITY_PROVIDER_ID) {
-		const extracted = extractAntigravityAuth(result.auth.apiKey, authorization);
-		authorization = extracted.authorization;
-		extractedToken = extracted.token;
-		accountEmail =
-			extracted.email ??
-			emailFromAntigravityCredential(
-				await readAntigravityStoredCredential(),
-			);
-	} else if (!authorization && result.auth.apiKey) {
-		authorization = `Bearer ${result.auth.apiKey}`;
-	}
-
+	const authorization =
+		headerValue(result.auth.headers, "Authorization") ??
+		(result.auth.apiKey ? `Bearer ${result.auth.apiKey}` : undefined);
 	if (!authorization) return undefined;
 	const headers = { Authorization: authorization };
 	const secrets = [
 		result.auth.apiKey,
-		extractedToken && extractedToken !== result.auth.apiKey ? extractedToken : undefined,
 		headerValue(result.auth.headers, "Authorization"),
 		authorization,
 	].filter((value): value is string => Boolean(value));
@@ -431,7 +287,6 @@ export async function resolveUsageAuth(
 			actualProviderId: model.provider,
 			model,
 			openaiClientId: clientId,
-			accountEmail,
 			// Only the backend credential is sent to ChatGPT. The active API token
 			// is used locally for registration matching and cache invalidation.
 			headers: companion.headers,
@@ -441,7 +296,6 @@ export async function resolveUsageAuth(
 	}
 	return {
 		actualProviderId: model.provider,
-		accountEmail,
 		apiKey: result.auth.apiKey,
 		headers,
 		fingerprint: fingerprintResolvedAuth({ headers }, salt),
@@ -491,10 +345,7 @@ export async function queryProviderUsage(
 		return await adapter.query(auth, signal, timeoutMs);
 	} catch (error) {
 		if (error instanceof Error && error.name === "AbortError") throw error;
-		const message = redactUsageError(errorMessage(error), auth.secrets);
-		throw error instanceof UsageUnsupportedError
-			? new UsageUnsupportedError(message)
-			: new Error(message);
+		throw new Error(redactUsageError(errorMessage(error), auth.secrets));
 	}
 }
 
@@ -541,11 +392,8 @@ export async function fetchProviderJson(
 			description,
 		);
 		if (!response.ok) {
-			throw Object.assign(
-				new Error(
-					`${description} returned ${response.status} ${response.statusText}: ${redactUsageError(text, auth.secrets)}`,
-				),
-				{ status: response.status },
+			throw new Error(
+				`${description} returned ${response.status} ${response.statusText}: ${redactUsageError(text, auth.secrets)}`,
 			);
 		}
 		let parsed: unknown;
@@ -637,15 +485,6 @@ function candidateModels(
 	for (const model of ctx.modelRegistry.getAvailable()) add(model);
 	for (const model of ctx.modelRegistry.getAll()) add(model);
 	return candidates;
-}
-
-function isHttpUrl(value: string): boolean {
-	try {
-		const { protocol } = new URL(value);
-		return protocol === "https:" || protocol === "http:";
-	} catch {
-		return false;
-	}
 }
 
 function hasOfficialOrigin(
